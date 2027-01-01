@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Completed scan progress reports the same file count and logical size as the final totals, including hard links.
+
 ## 2026-12-26: diskport 0.1.0, the first release: what takes up a drive
 
 - Scans a folder or drive with many readers at once, without opening files to measure them.
