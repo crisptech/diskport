@@ -91,12 +91,15 @@ impl Tree {
         self.attrs[row] & ATTR_DIRECTORY != 0 && self.attrs[row] & FLAG_LINK == 0
     }
 
+    fn counts_file(&self, row: usize) -> bool {
+        !self.is_dir(row) && self.attrs[row] & (FLAG_LINK | FLAG_EXTRA_NAME) == 0
+    }
+
     /// Every folder's (logical, on disk, files) totals: one pass from the last row back to the first.
     pub fn totals(&self) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
         let n = self.len();
         let (mut tl, mut td) = (self.logical.clone(), self.on_disk.clone());
-        let mut tf: Vec<u64> =
-            (0..n).map(|r| (!self.is_dir(r) && self.attrs[r] & (FLAG_LINK | FLAG_EXTRA_NAME) == 0) as u64).collect();
+        let mut tf: Vec<u64> = (0..n).map(|r| self.counts_file(r) as u64).collect();
         for r in (1..n).rev() {
             let p = self.parent[r] as usize;
             tl[p] += tl[r];
@@ -307,6 +310,12 @@ pub fn start(path: &str, threads: usize) -> Arc<Scan> {
         if !s.cancel.load(Ordering::Relaxed) {
             s.settle_links(n);
         }
+        {
+            let t = s.tree.lock().unwrap();
+            let files = (0..t.len()).filter(|&r| t.counts_file(r)).count() as u64;
+            s.files.store(files, Ordering::Relaxed);
+            s.bytes.store(t.logical.iter().sum(), Ordering::Relaxed);
+        }
         *s.finished.lock().unwrap() = true;
         s.done.store(true, Ordering::Release);
     });
@@ -377,13 +386,15 @@ pub unsafe extern "C" fn dp_scan_progress(h: *mut c_void, out: *mut u64) -> i32 
         return -1;
     }
     let s = scan_ref(h);
+    // Acquire completion before reading the final counters.
+    let done = s.done.load(Ordering::Acquire);
     let rows = s.rows.load(Ordering::Acquire);
     let v = [
         s.files.load(Ordering::Relaxed),
         s.folders.load(Ordering::Relaxed),
         s.bytes.load(Ordering::Relaxed),
         s.errors.load(Ordering::Relaxed),
-        s.done.load(Ordering::Acquire) as u64,
+        done as u64,
         rows,
         s.cluster,
     ];

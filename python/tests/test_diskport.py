@@ -33,7 +33,7 @@ def test_sizes_and_folder_totals(tmp_path):
     assert snap.on_disk[rows["a/one.bin"]] == -(-5000 // c) * c
     assert snap.on_disk[rows["zero.txt"]] == 0
     assert snap.total_logical[rows["a"]] == 5010
-    assert snap.total_logical[0] == 5010
+    assert prog.bytes == snap.total_logical[0] == 5010
     assert snap.total_files[rows["a"]] == 2 and snap.total_files[0] == 3
     assert snap.total_logical[rows["empty"]] == 0 and snap.is_dir(rows["empty"])
     assert snap.children(rows["a"])[0] == rows["a/one.bin"]
@@ -61,9 +61,33 @@ def test_a_hard_link_counts_once_with_the_size_written_through_its_other_name(tm
     assert snap.logical[rows["a/data.bin"]] == 301_000
     assert snap.logical[rows["b/same.bin"]] == 0
     assert snap.attrs[rows["b/same.bin"]] & diskport.EXTRA_NAME
-    assert snap.total_logical[0] == 301_000
-    assert prog.files == 2  # names read; the totals count the file once
-    assert snap.total_files[0] == 1
+    assert prog.bytes == snap.total_logical[0] == 301_000
+    assert prog.files == snap.total_files[0] == 1
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_done_progress_matches_final_totals_without_waiting(tmp_path, threads):
+    (tmp_path / "sub").mkdir()
+    first = tmp_path / "a.bin"
+    first.write_bytes(b"x" * 100_000)
+    os.link(first, tmp_path / "b.bin")
+    os.link(first, tmp_path / "sub" / "c.bin")
+    empty = tmp_path / "empty"
+    empty.touch()
+    os.link(empty, tmp_path / "sub" / "empty")
+    (tmp_path / "other.bin").write_bytes(b"abc")
+
+    with diskport.Scan(tmp_path, threads) as s:
+        deadline = time.monotonic() + 10
+        prog = s.progress()
+        while not prog.done:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+            prog = s.progress()
+        snap = s.snapshot()
+        assert prog.files == snap.total_files[0] == 3
+        assert prog.bytes == snap.total_logical[0] == 100_003
+        assert s.progress() == prog
 
 
 def test_a_link_to_a_folder_is_listed_but_not_followed(tmp_path):
@@ -104,12 +128,16 @@ def test_a_snapshot_mid_scan_is_consistent_and_cancel_stops(tmp_path):
         d = tmp_path / f"d{i // 20}" / f"s{i}"
         d.mkdir(parents=True)
         (d / "f").write_bytes(b"1")
+    os.link(tmp_path / "d0" / "s0" / "f", tmp_path / "d0" / "s0" / "again")
     s = diskport.Scan(tmp_path, 1)
     snap = s.snapshot()  # whatever is there: parents before children, totals add up
     assert all(snap.parent[r] < r for r in range(1, snap.rows))
     s.cancel()
-    s.wait()
-    assert s.progress().done
+    last = s.wait()
+    prog = s.progress()
+    assert prog.done
+    assert prog.files == last.total_files[0]
+    assert prog.bytes == last.total_logical[0]
     s.close()
     with pytest.raises(diskport.DiskportError):
         s.progress()
@@ -195,8 +223,8 @@ def test_the_totals_are_du_s(tmp_path):
     link = os.lstat(tmp_path / "elsewhere").st_blocks * 512
     du = int(subprocess.run(["du", "-s", "-k", str(tmp_path)], capture_output=True, check=True).stdout.split()[0]) * 1024
     assert snap.total_on_disk[0] == sum(held.values()) == du - folders - link
-    assert snap.total_logical[0] == 700_001 + 100 + 50_000_003 + 30_000
+    assert prog.bytes == snap.total_logical[0] == 700_001 + 100 + 50_000_003 + 30_000
     assert snap.on_disk[rows_by_path(snap)["holes.bin"]] < 100_000
-    assert prog.errors == 0 and snap.total_files[0] == 4
+    assert prog.errors == 0 and prog.files == snap.total_files[0] == 4
     mtimes = {snap.name(r): snap.mtime[r] for r in range(1, snap.rows)}
     assert abs(mtimes["small.txt"] / 1e7 - 11_644_473_600 - os.stat(tmp_path / "a" / "b" / "small.txt").st_mtime) < 1e-3
