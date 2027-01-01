@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Completed scan progress reports the same file count and logical size as the final totals, including hard links.
+- When a scan is done, its progress gives the same file count and size as the totals, hard links included. Contributed by [@0xDemigod](https://github.com/0xDemigod) in [#7](https://github.com/crisptech/diskport/pull/7).
 
 ## 2026-12-26: diskport 0.1.0, the first release: what takes up a drive
 
