@@ -143,6 +143,67 @@ def test_a_snapshot_mid_scan_is_consistent_and_cancel_stops(tmp_path):
         s.progress()
 
 
+def test_cancelled_progress_is_distinct_from_an_empty_scan(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with diskport.Scan(empty, 1) as scan:
+        scan.wait()
+        complete = scan.progress()
+        assert complete.done and not complete.cancelled
+        scan.cancel()
+        assert scan.progress() == complete
+
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(1200):
+        (big / str(i)).mkdir()
+    for _ in range(3):
+        with diskport.Scan(big, 1) as scan:
+            scan.cancel()
+            snap = scan.wait()
+            progress = scan.progress()
+            assert progress.done
+            assert progress.files == snap.total_files[0]
+            assert progress.bytes == snap.total_logical[0]
+            scan.cancel()
+            assert scan.progress() == progress
+            if progress.cancelled:
+                break
+    assert progress.cancelled
+
+
+def test_c_progress_keeps_its_seven_word_buffer(tmp_path):
+    import ctypes
+
+    with diskport.Scan(tmp_path, 1) as scan:
+        scan.wait()
+        library = diskport.lib()
+        h = scan._handle()
+        guard = 0xDEADBEEF
+        out = (ctypes.c_uint64 * 8)(*[guard] * 8)
+        assert library.dp_scan_progress(h, out) == 0
+        assert out[4] == 1 and out[5] == 1 and out[7] == guard
+        assert library.dp_scan_cancelled(h) == 0
+        assert library.dp_scan_cancelled(None) == -1
+
+
+def test_progress_still_accepts_seven_positional_arguments():
+    progress = diskport.Progress(1, 2, 3, 4, True, 5, 6)
+    assert not progress.cancelled
+
+
+def test_v1_library_is_rejected_before_binding_v2_symbols(monkeypatch):
+    class OldLibrary:
+        @staticmethod
+        def dp_api_version():
+            return 1
+
+    monkeypatch.setattr(diskport.ctypes, "CDLL", lambda _: OldLibrary())
+    monkeypatch.setattr(diskport, "_lib", None)
+    with pytest.raises(diskport.DiskportError, match="interface version 1, 2 is needed"):
+        diskport.lib()
+
+
 windows = pytest.mark.skipif(sys.platform != "win32", reason="NTFS")
 
 
