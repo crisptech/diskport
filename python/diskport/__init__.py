@@ -1,9 +1,9 @@
 """diskport: finds what takes up a drive (Python interface to diskport.dll, libdiskport.so or libdiskport.dylib).
 
     scan = diskport.Scan(r"D:\\Videos")      # starts at once; reading goes on in the background
-    scan.progress()                          # files, folders, bytes so far, and whether it is done
+    scan.progress()                          # files, folders, bytes so far, done, cancelled
     snap = scan.snapshot()                   # the rows found so far, as columns (works mid-scan)
-    scan.wait(); snap = scan.snapshot()      # final: hard links settled, folder totals exact
+    scan.wait(); snap = scan.snapshot()      # final: hard links settled unless cancelled
 
 Sizes follow the drive: size on disk is rounded up to the cluster, compressed and sparse files report what they
 hold, a hard-linked file counts once (at its first path in sorted order), links to other places are listed but
@@ -37,7 +37,7 @@ __all__ = [
     "dll_path",
 ]
 
-API_VERSION = 1
+API_VERSION = 2
 
 DIRECTORY, SPARSE, REPARSE, COMPRESSED = 0x10, 0x200, 0x400, 0x800
 LINK, EXTRA_NAME, UNREADABLE, NOT_HERE = 0x0100_0000, 0x0200_0000, 0x0400_0000, 0x0800_0000
@@ -70,6 +70,7 @@ _SIGS = {
     "dp_scan_progress": (ctypes.c_int32, [c_void_p, POINTER(c_uint64)]),
     "dp_scan_wait": (ctypes.c_int32, [c_void_p]),
     "dp_scan_cancel": (ctypes.c_int32, [c_void_p]),
+    "dp_scan_cancelled": (ctypes.c_int32, [c_void_p]),
     "dp_column": (c_size_t, [c_void_p, c_uint32, c_void_p, c_size_t]),
     "dp_names": (c_size_t, [c_void_p, c_void_p, c_size_t]),
     "dp_scan_free": (None, [c_void_p]),
@@ -83,11 +84,13 @@ def lib() -> ctypes.CDLL:
     with _lib_lock:
         if _lib is None:
             d = ctypes.CDLL(str(dll_path()))
+            d.dp_api_version.restype, d.dp_api_version.argtypes = _SIGS["dp_api_version"]
+            version = d.dp_api_version()
+            if version < API_VERSION:
+                raise DiskportError(f"{dll_path()} is interface version {version}, {API_VERSION} is needed")
             for name, (res, args) in _SIGS.items():
                 f = getattr(d, name)
                 f.restype, f.argtypes = res, args
-            if d.dp_api_version() < API_VERSION:
-                raise DiskportError(f"{dll_path()} is interface version {d.dp_api_version()}, {API_VERSION} is needed")
             _lib = d
         return _lib
 
@@ -101,6 +104,7 @@ class Progress:
     done: bool
     rows: int
     cluster: int
+    cancelled: bool = False
 
 
 class Snapshot:
@@ -157,8 +161,10 @@ class Scan:
 
     def progress(self) -> Progress:
         out = (c_uint64 * 7)()
-        lib().dp_scan_progress(self._handle(), out)
-        return Progress(out[0], out[1], out[2], out[3], bool(out[4]), out[5], out[6])
+        d, h = lib(), self._handle()
+        d.dp_scan_progress(h, out)
+        done = bool(out[4])
+        return Progress(out[0], out[1], out[2], out[3], done, out[5], out[6], done and bool(d.dp_scan_cancelled(h)))
 
     def wait(self) -> Snapshot:
         lib().dp_scan_wait(self._handle())
