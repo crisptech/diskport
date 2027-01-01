@@ -145,6 +145,7 @@ pub struct Scan {
     pub rows: AtomicU64,
     pub done: AtomicBool,
     cancel: AtomicBool,
+    cancelled: AtomicBool,
     pub cluster: u64,
     #[cfg_attr(not(windows), allow(dead_code))]
     root: os::Place,
@@ -274,12 +275,12 @@ impl Scan {
     }
 }
 
-pub fn start(path: &str, threads: usize) -> Arc<Scan> {
+fn new_scan(path: &str) -> Arc<Scan> {
     let (plain, list_root) = os::root(path);
     let mut tree = Tree::default();
     let name = plain.trim_end_matches(std::path::is_separator).rsplit(std::path::is_separator).next().unwrap_or("").to_string();
     tree.push(0, &name, 0, 0, ATTR_DIRECTORY, 0, 0);
-    let scan = Arc::new(Scan {
+    Arc::new(Scan {
         tree: Mutex::new(tree),
         queue: Mutex::new(Queue { jobs: VecDeque::from([Job { row: 0, path: list_root.clone() }]), busy: 0, stop: false }),
         wake: Condvar::new(),
@@ -290,11 +291,16 @@ pub fn start(path: &str, threads: usize) -> Arc<Scan> {
         rows: AtomicU64::new(1),
         done: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
         cluster: os::cluster_of(&plain),
         root: list_root,
         workers: Mutex::new(Vec::new()),
         finished: Mutex::new(false),
-    });
+    })
+}
+
+pub fn start(path: &str, threads: usize) -> Arc<Scan> {
+    let scan = new_scan(path);
     let n = threads.clamp(1, 64);
     let mut hs = Vec::with_capacity(n);
     for _ in 0..n {
@@ -307,23 +313,28 @@ pub fn start(path: &str, threads: usize) -> Arc<Scan> {
         for h in hs {
             let _ = h.join();
         }
-        if !s.cancel.load(Ordering::Relaxed) {
-            s.settle_links(n);
-        }
-        {
-            let t = s.tree.lock().unwrap();
-            let files = (0..t.len()).filter(|&r| t.counts_file(r)).count() as u64;
-            s.files.store(files, Ordering::Relaxed);
-            s.bytes.store(t.logical.iter().sum(), Ordering::Relaxed);
-        }
-        *s.finished.lock().unwrap() = true;
-        s.done.store(true, Ordering::Release);
+        s.finish(n, s.cancel.load(Ordering::Relaxed));
     });
     scan.workers.lock().unwrap().push(watcher);
     scan
 }
 
 impl Scan {
+    fn finish(&self, threads: usize, cancelled: bool) {
+        if !cancelled {
+            self.settle_links(threads);
+        }
+        {
+            let t = self.tree.lock().unwrap();
+            let files = (0..t.len()).filter(|&r| t.counts_file(r)).count() as u64;
+            self.files.store(files, Ordering::Relaxed);
+            self.bytes.store(t.logical.iter().sum(), Ordering::Relaxed);
+        }
+        self.cancelled.store(cancelled, Ordering::Relaxed);
+        *self.finished.lock().unwrap() = true;
+        self.done.store(true, Ordering::Release);
+    }
+
     pub fn wait(&self) {
         let hs: Vec<JoinHandle<()>> = self.workers.lock().unwrap().drain(..).collect();
         for h in hs {
@@ -341,7 +352,7 @@ impl Scan {
 
 // ---- C interface ----------------------------------------------------------------------------------------------
 
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// Columns dp_column copies out: u64 each unless said.
 pub const COL_PARENT: u32 = 0; // u32
@@ -420,6 +431,16 @@ pub unsafe extern "C" fn dp_scan_cancel(h: *mut c_void) -> i32 {
     0
 }
 
+/// Whether the finished scan was cancelled (1), or is still running or finished normally (0).
+#[no_mangle]
+pub unsafe extern "C" fn dp_scan_cancelled(h: *mut c_void) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    let s = scan_ref(h);
+    (s.done.load(Ordering::Acquire) && s.cancelled.load(Ordering::Relaxed)) as i32
+}
+
 /// Copies up to `rows` values of a column into `out` (u32 or u64 per the column); returns the rows copied.
 /// Works while the scan runs: it copies the rows found so far.
 #[no_mangle]
@@ -496,14 +517,59 @@ mod tests {
         std::thread::spawn(move || {
             let mut out = [0u64; 7];
             unsafe { dp_scan_progress(ptr as *mut c_void, out.as_mut_ptr()) };
-            let _ = tx.send(out);
+            let cancelled = unsafe { dp_scan_cancelled(ptr as *mut c_void) };
+            let _ = tx.send((out, cancelled));
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(2));
         drop(held);
-        let out = got.expect("progress waited for the tree's lock");
+        let (out, cancelled) = got.expect("progress waited for the tree's lock");
+        assert_eq!(cancelled, 0);
         assert_eq!(out[5], 3, "rows: the folder, sub and a.txt");
         assert_eq!(out[0], 1, "files");
         unsafe { drop(Arc::from_raw(ptr as *const Scan)) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancellation_before_work_is_reported_only_after_finish() {
+        let dir = std::env::temp_dir().join(format!("diskport-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let scan = new_scan(dir.to_str().unwrap());
+        let h = Arc::as_ptr(&scan) as *mut c_void;
+        scan.cancel();
+        assert_eq!(unsafe { dp_scan_cancelled(h) }, 0);
+        scan.work();
+        scan.finish(1, scan.cancel.load(Ordering::Relaxed));
+        assert_eq!(unsafe { dp_scan_cancelled(h) }, 1);
+        assert_eq!(scan.rows.load(Ordering::Acquire), 1);
+        assert_eq!(scan.bytes.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancellation_state_matches_the_hard_link_pass() {
+        let dir = std::env::temp_dir().join(format!("diskport-cancel-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::hard_link(dir.join("a.txt"), dir.join("b.txt")).unwrap();
+        for early in [true, false] {
+            let scan = new_scan(dir.to_str().unwrap());
+            let h = Arc::as_ptr(&scan) as *mut c_void;
+            scan.work();
+            if early {
+                scan.cancel();
+            }
+            let cancelled = scan.cancel.load(Ordering::Relaxed);
+            scan.cancel();
+            assert_eq!(unsafe { dp_scan_cancelled(h) }, 0);
+            scan.finish(1, cancelled);
+            assert_eq!(unsafe { dp_scan_cancelled(h) }, early as i32);
+            assert_eq!(scan.files.load(Ordering::Relaxed), if early { 2 } else { 1 });
+            assert_eq!(scan.bytes.load(Ordering::Relaxed), if early { 10 } else { 5 });
+            scan.cancel();
+            assert_eq!(unsafe { dp_scan_cancelled(h) }, early as i32);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
