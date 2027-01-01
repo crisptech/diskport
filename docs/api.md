@@ -12,6 +12,8 @@
 | `scan.cancel()` | stops the scan |
 | `scan.close()` | frees it (also done by `with`) |
 
+Until `done` is true, the progress counts are estimates and need not agree with a snapshot. Once `done` is true, its `files` and `bytes` equal the root row's `total_files[0]` and `total_logical[0]`, including a cancelled scan's partial result. Hard links are settled at the end of a full scan.
+
 A `Snapshot` holds one row per file or folder as columns (`parent`, `logical`, `on_disk`, `attrs`, `id`, `mtime`, `total_logical`, `total_on_disk`, `total_files`), as `array.array`, so `numpy.frombuffer` can view them without a copy. Row 0 is the scanned folder, and every row's parent comes before it. `name(row)`, `is_dir(row)`, `rel_path(row)` and `children(row)` (biggest on disk first) read them. `mtime` is a Windows FILETIME (100 ns since 1601).
 
 `attrs` holds the file attributes plus four flags: `LINK` (a link, not followed), `EXTRA_NAME` (a later name of a hard-linked file, counted at its first), `UNREADABLE` (a folder that could not be listed) and `NOT_HERE` (a cloud file whose data is not on this PC).
