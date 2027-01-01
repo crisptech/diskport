@@ -1,0 +1,18 @@
+[package]
+name = "diskport"
+description = "Finds what takes up a drive: many folders read at once, sizes as the drive stores them (compressed and sparse files, hard links counted once, links not followed, cloud files never downloaded); C and Python interfaces"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Crisp Tech"]
+repository = "https://github.com/crisptech/diskport"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
